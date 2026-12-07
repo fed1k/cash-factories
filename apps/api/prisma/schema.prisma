@@ -1,0 +1,241 @@
+// Data model — see docs/DESIGN.md §6.
+// Tables use snake_case names via @@map (e.g. adaptation_params, adaptation_events).
+// Money is stored as Int (whole roubles) to avoid floating-point errors; weights/forecasts are Float.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Stage {
+  KIOSK
+  STORE
+  CHAIN
+}
+
+enum GameStatus {
+  ACTIVE
+  BANKRUPT
+}
+
+enum LedgerType {
+  PURCHASE
+  SALE
+  RENT
+  SALARY
+  WRITEOFF
+  UPGRADE
+  LOCATION_OPEN
+}
+
+/// Learned parameter keys. WEEKDAY_0 = Monday … WEEKDAY_6 = Sunday.
+enum ParamKey {
+  TREND
+  WEEKDAY_0
+  WEEKDAY_1
+  WEEKDAY_2
+  WEEKDAY_3
+  WEEKDAY_4
+  WEEKDAY_5
+  WEEKDAY_6
+  SAFETY
+  MARKUP
+}
+
+/// What caused an adaptation event.
+enum EventSource {
+  SALES // learned from a simulated day's observable data
+  USER // manual override of a weight or rule
+  RESET // reset to initial values
+  TRANSFER // copied from another location when a branch opens
+}
+
+model Game {
+  id          String     @id @default(cuid())
+  seed        Int
+  stage       Stage      @default(KIOSK)
+  status      GameStatus @default(ACTIVE)
+  /// The next day to be simulated (day 1 = Monday).
+  day         Int        @default(1)
+  cash        Int
+  autoReorder Boolean    @default(false)
+  autoPricing Boolean    @default(false)
+  createdAt   DateTime   @default(now())
+
+  config    AdaptationConfig?
+  locations Location[]
+  sales     SalesRecord[]
+  ledger    LedgerEntry[]
+  params    AdaptationParam[]
+  events    AdaptationEvent[]
+
+  @@map("games")
+}
+
+/// Global product catalog (seeded from src/domain/catalog.ts).
+model Product {
+  id            String @id // SKU, e.g. "MILK"
+  name          String
+  unit          String
+  unitCost      Int
+  refPrice      Int
+  baseDemand    Float
+  shelfLifeDays Int
+  elasticity    Float
+  unlockStage   Stage
+  sortOrder     Int
+
+  @@map("products")
+}
+
+model Location {
+  id           String @id @default(cuid())
+  gameId       String
+  game         Game   @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  name         String
+  footfall     Float  @default(1.0)
+  rentPerDay   Int
+  salaryPerDay Int
+  openedOnDay  Int
+  sortOrder    Int    @default(0)
+
+  listings Listing[]
+  batches  StockBatch[]
+
+  @@map("locations")
+}
+
+/// A product sold at a location, with its current shelf price.
+model Listing {
+  locationId String
+  location   Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  productId  String
+  price      Int
+
+  @@id([locationId, productId])
+  @@map("listings")
+}
+
+/// Stock is kept in batches so we can sell FEFO (first-expiring, first-out) and expire by shelf life.
+model StockBatch {
+  id           String   @id @default(cuid())
+  locationId   String
+  location     Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  productId    String
+  qty          Int
+  unitCost     Int
+  receivedDay  Int
+  /// Last day the batch can be sold; it is written off at the end of this day.
+  expiresOnDay Int
+
+  @@index([locationId, productId])
+  @@map("stock_batches")
+}
+
+/// One row per location × product × simulated day.
+model SalesRecord {
+  id                String  @id @default(cuid())
+  gameId            String
+  game              Game    @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  locationId        String
+  productId         String
+  day               Int
+  price             Int
+  /// Forecast frozen BEFORE the day was simulated.
+  forecast          Float
+  /// { base, weekday, price, trend, footfall } — the factors that produced `forecast`.
+  forecastBreakdown Json
+  available         Int
+  sold              Int
+  /// Hidden-market demand. Stored only for the debug view and tests — adaptation never reads it.
+  trueDemand        Int
+  stockout          Boolean
+  expired           Int
+  revenue           Int
+  cogs              Int
+
+  @@unique([locationId, productId, day])
+  @@index([gameId, day])
+  @@map("sales_records")
+}
+
+model LedgerEntry {
+  id         String     @id @default(cuid())
+  gameId     String
+  game       Game       @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  locationId String?
+  day        Int
+  type       LedgerType
+  /// Signed cash change: purchases negative, sales positive. 0 for WRITEOFF.
+  amount     Int
+  /// WRITEOFF only: value of lost goods at purchase cost.
+  costValue  Int?
+  productId  String?
+  qty        Int?
+  memo       String
+  createdAt  DateTime   @default(now())
+
+  @@index([gameId, day])
+  @@map("ledger_entries")
+}
+
+model AdaptationParam {
+  id           String   @id @default(cuid())
+  gameId       String
+  game         Game     @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  locationId   String
+  productId    String
+  key          ParamKey
+  value        Float
+  initialValue Float
+  min          Float
+  max          Float
+  updatedDay   Int?
+
+  @@unique([locationId, productId, key])
+  @@index([gameId])
+  @@map("adaptation_params")
+}
+
+model AdaptationEvent {
+  id         String      @id @default(cuid())
+  gameId     String
+  game       Game        @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  day        Int
+  locationId String?
+  productId  String?
+  /// ParamKey, "config.<field>" or "ALL"
+  key        String
+  oldValue   Float?
+  newValue   Float?
+  source     EventSource
+  /// Which rule fired, e.g. "forecast_error", "stockout", "expiry", "manual", "reset".
+  rule       String
+  /// The data that caused the change (observation snapshot).
+  evidence   Json
+  /// Pre-rendered human-readable sentence (Russian UI).
+  message    String
+  createdAt  DateTime    @default(now())
+
+  @@index([gameId, day])
+  @@map("adaptation_events")
+}
+
+/// The adaptation "rules" — editable from the UI and reset together with the params.
+model AdaptationConfig {
+  gameId         String @id
+  game           Game   @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  lrTrend        Float  @default(0.10)
+  lrWeekday      Float  @default(0.25)
+  deadBand       Float  @default(0.05)
+  errorClamp     Float  @default(0.5)
+  stockoutUplift Float  @default(1.15)
+  safetyStep     Float  @default(0.05)
+  markupStep     Float  @default(0.05)
+
+  @@map("adaptation_config")
+}

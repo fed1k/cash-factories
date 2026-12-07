@@ -1,0 +1,12 @@
+{
+  "name": "kiosk-to-chain",
+  "private": true,
+  "description": "From Kiosk to Retail Chain — a shop/bookkeeping/automation game with explainable adaptive demand forecasting",
+  "scripts": {
+    "install:all": "npm --prefix apps/api install && npm --prefix apps/web install",
+    "dev:api": "npm --prefix apps/api run start:dev",
+    "dev:web": "npm --prefix apps/web run dev",
+    "test": "npm --prefix apps/api test",
+    "build": "npm --prefix apps/api run build && npm --prefix apps/web run build"
+  }
+}
